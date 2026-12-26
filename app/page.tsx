@@ -53,8 +53,9 @@ export default function Home() {
     if (!trimmed || isLoading || cooldown > 0) return;
 
     setError(null);
+    const previousMessages = messages;
     const updatedMessages: Message[] = [
-      ...messages,
+      ...previousMessages,
       { role: "user", content: trimmed },
     ];
     setMessages(updatedMessages);
@@ -68,19 +69,29 @@ export default function Home() {
         body: JSON.stringify({ messages: updatedMessages }),
       });
 
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: { reply?: string; error?: string } = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(
+          res.status === 404
+            ? "Route /api/chat introuvable (404). Vérifiez que app/api/chat/route.ts est déployé."
+            : `Réponse invalide du serveur (HTTP ${res.status}). Vérifiez les logs Vercel.`
+        );
+      }
 
       if (res.status === 429) {
         const retryAfter = Number(res.headers.get("Retry-After")) || 60;
         setCooldown(retryAfter);
         setError(data.error || "Limite de requêtes atteinte. Patientez un instant.");
-        // Remove the unsent user message so they can retry cleanly later
-        setMessages(messages);
+        setMessages(previousMessages);
+        setInput(trimmed);
         return;
       }
 
       if (!res.ok) {
-        throw new Error(data.error || "Erreur lors de la réponse du serveur.");
+        throw new Error(data.error || `Erreur serveur (HTTP ${res.status}).`);
       }
 
       setMessages((prev) => [
@@ -91,7 +102,8 @@ export default function Home() {
       setError(
         err instanceof Error ? err.message : "Impossible de contacter PharmaQual AI."
       );
-      setMessages(messages);
+      setMessages(previousMessages);
+      setInput(trimmed);
     } finally {
       setIsLoading(false);
     }

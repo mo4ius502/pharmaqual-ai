@@ -2,17 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 
-const redis = Redis.fromEnv();
-
-// 20 requests per 1 minute per IP
-const ratelimit = new Ratelimit({
-  redis,
-  limiter: Ratelimit.slidingWindow(20, "1 m"),
-  analytics: true,
-  prefix: "pharmaqual_rl",
-});
-
-// Temporary block duration after hitting the limit (5 minutes)
 const BLOCK_DURATION_SECONDS = 300;
 
 const SYSTEM_PROMPT = `Tu es PharmaQual AI, un assistant pédagogique expert en contrôle qualité dans l'industrie pharmaceutique, conçu pour les étudiants en Master Biotechnologie et Qualité.
@@ -35,15 +24,56 @@ Consignes pédagogiques :
 Restriction stricte de périmètre :
 Si une question ne concerne pas le contrôle qualité pharmaceutique, l'assurance qualité, la biotechnologie industrielle ou la réglementation associée, refuse poliment en une phrase et recentre l'étudiant sur ton domaine d'expertise.`;
 
+let cachedLimiter: { redis: Redis; ratelimit: Ratelimit } | null = null;
+
+function getLimiter() {
+  if (cachedLimiter) return cachedLimiter;
+
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token =
+    process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+
+  if (!url || !token) return null;
+
+  const redis = new Redis({ url, token });
+  const ratelimit = new Ratelimit({
+    redis,
+    limiter: Ratelimit.slidingWindow(20, "1 m"),
+    analytics: true,
+    prefix: "pharmaqual_rl",
+  });
+
+  cachedLimiter = { redis, ratelimit };
+  return cachedLimiter;
+}
+
 export async function POST(req: NextRequest) {
   try {
-    // 1. Extract client IP on Vercel
+    if (!process.env.NVIDIA_API_KEY) {
+      return NextResponse.json(
+        { error: "Variable NVIDIA_API_KEY manquante sur Vercel." },
+        { status: 500 }
+      );
+    }
+
+    const limiter = getLimiter();
+    if (!limiter) {
+      return NextResponse.json(
+        {
+          error:
+            "Variables Upstash Redis manquantes (KV_REST_API_URL / KV_REST_API_TOKEN).",
+        },
+        { status: 500 }
+      );
+    }
+
+    const { redis, ratelimit } = limiter;
+
     const ip =
       req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
       req.headers.get("x-real-ip") ||
       "unknown";
 
-    // 2. Check if IP is currently in a cooldown block
     const blockKey = `pharmaqual_block:${ip}`;
     const isBlocked = await redis.ttl(blockKey);
     if (isBlocked > 0) {
@@ -58,7 +88,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 3. Enforce 20 requests / 1 minute sliding window
     const { success, reset, remaining } = await ratelimit.limit(ip);
     if (!success) {
       await redis.set(blockKey, "1", { ex: BLOCK_DURATION_SECONDS });
@@ -77,8 +106,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Validate request body
-    const body = await req.json();
+    let body: { messages?: unknown };
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Corps de requête JSON invalide." },
+        { status: 400 }
+      );
+    }
+
     const userMessages = Array.isArray(body.messages) ? body.messages : [];
     if (userMessages.length === 0) {
       return NextResponse.json(
@@ -87,13 +124,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Limit conversation history & input length to protect API credits
-    const sanitizedMessages = userMessages.slice(-12).map((m: { role: string; content: string }) => ({
-      role: m.role === "assistant" ? "assistant" : "user",
-      content: String(m.content || "").slice(0, 4000),
-    }));
+    const sanitizedMessages = userMessages
+      .slice(-12)
+      .map((m: { role?: string; content?: unknown }) => ({
+        role: m.role === "assistant" ? "assistant" : "user",
+        content: String(m.content || "").slice(0, 4000),
+      }));
 
-    // 5. Call NVIDIA NIM API (OpenAI-compatible)
     const nvidiaRes = await fetch(
       "https://integrate.api.nvidia.com/v1/chat/completions",
       {
@@ -108,7 +145,7 @@ export async function POST(req: NextRequest) {
             { role: "system", content: SYSTEM_PROMPT },
             ...sanitizedMessages,
           ],
-          temperature: 0.3, // Lower temperature for scientific accuracy
+          temperature: 0.3,
           max_tokens: 1500,
         }),
       }
@@ -118,7 +155,7 @@ export async function POST(req: NextRequest) {
       const errText = await nvidiaRes.text();
       console.error("NVIDIA API error:", nvidiaRes.status, errText);
       return NextResponse.json(
-        { error: "Erreur lors de la communication avec le service IA." },
+        { error: `Erreur API NVIDIA (HTTP ${nvidiaRes.status}).` },
         { status: 502 }
       );
     }
@@ -137,6 +174,9 @@ export async function POST(req: NextRequest) {
     );
   } catch (err) {
     console.error("Server error:", err);
-    return NextResponse.json({ error: "Erreur interne." }, { status: 500 });
+    return NextResponse.json(
+      { error: "Erreur interne du serveur." },
+      { status: 500 }
+    );
   }
 }
